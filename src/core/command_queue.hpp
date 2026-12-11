@@ -13,6 +13,10 @@ enum class CommandType : std::uint16_t {
     SpawnSoundCell,
     SpawnPulseCell,
     MoveCell,
+    SetCellRadius,
+    ConnectCells,
+    DisconnectCells,
+    RemoveCell,
     CycleSoundEngine
 };
 

@@ -105,6 +105,7 @@ namespace synaps::cells {
 struct AudioRuntime {
     PatchCore core {};
     std::array<dsp::CellDspContext, MAX_CELLS> cellDsp {};
+    std::array<ProximityLinkVisualState, MAX_PROXIMITY_LINKS> proxLinks {};
     SpscCommandQueue<256> cmdQueue {};
     LockFreeSnapshotBuffer snapshotBuf {};
     float sampleRate = 48000.0f;
@@ -137,6 +138,14 @@ inline CellId allocateCellSlot(AudioRuntime& rt) noexcept {
 }
 
 inline void addConnection(PatchCore& core, CellId src, CellId dst, ConnectionMode mode, float amt) noexcept {
+    if (src >= MAX_CELLS || dst >= MAX_CELLS || src == dst) return;
+    for (Connection& existing : core.connections) {
+        if (existing.active && existing.source == src && existing.target == dst && existing.mode == mode) {
+            existing.amount = amt;
+            existing.activity = 1.0f;
+            return;
+        }
+    }
     for (ConnectionId i = 0; i < MAX_CONNECTIONS; ++i) {
         if (!core.connections[i].active) {
             core.connections[i].id = i;
@@ -145,10 +154,47 @@ inline void addConnection(PatchCore& core, CellId src, CellId dst, ConnectionMod
             core.connections[i].target = dst;
             core.connections[i].mode = mode;
             core.connections[i].amount = amt;
-            core.connections[i].activity = 0.5f;
+            core.connections[i].activity = 1.0f;
             return;
         }
     }
+}
+
+inline void removeConnections(PatchCore& core, CellId idA, CellId idB, bool removeLastForCellA) noexcept {
+    if (removeLastForCellA && idA < MAX_CELLS) {
+        for (std::size_t idx = MAX_CONNECTIONS; idx > 0; --idx) {
+            Connection& conn = core.connections[idx - 1];
+            if (conn.active && (conn.source == idA || conn.target == idA)) {
+                conn.active = false;
+                conn.activity = 0.0f;
+                return;
+            }
+        }
+        return;
+    }
+
+    for (Connection& conn : core.connections) {
+        if (!conn.active) continue;
+        const bool directPair = (idA < MAX_CELLS && idB < MAX_CELLS && idA != idB) &&
+                                ((conn.source == idA && conn.target == idB) ||
+                                 (conn.source == idB && conn.target == idA));
+        const bool singleCellAll = (idA < MAX_CELLS && idB == INVALID_CELL) &&
+                                   (conn.source == idA || conn.target == idA);
+        if (directPair || singleCellAll) {
+            conn.active = false;
+            conn.activity = 0.0f;
+        }
+    }
+}
+
+inline void removeCellSlot(AudioRuntime& rt, CellId id) noexcept {
+    if (id >= MAX_CELLS) return;
+    PatchCore& core = rt.core;
+    core.cells[id].active = false;
+    core.cells[id].id = INVALID_CELL;
+    rt.cellDsp[id].filter.reset();
+    rt.cellDsp[id].pitchEnv = 0.0f;
+    removeConnections(core, id, INVALID_CELL, false);
 }
 
 inline void applyCommands(AudioRuntime& rt) noexcept {
@@ -161,6 +207,37 @@ inline void applyCommands(AudioRuntime& rt) noexcept {
                     core.cells[cmd.idA].pos.x = std::clamp(cmd.vec.x, -1.0f, 1.0f);
                     core.cells[cmd.idA].pos.y = std::clamp(cmd.vec.y, -1.0f, 1.0f);
                 }
+                break;
+            }
+            case CommandType::SetCellRadius: {
+                if (cmd.idA < MAX_CELLS && core.cells[cmd.idA].active) {
+                    core.cells[cmd.idA].targetRadius = std::clamp(cmd.fA, 0.03f, 0.35f);
+                }
+                break;
+            }
+            case CommandType::ConnectCells: {
+                if (cmd.idA < MAX_CELLS && cmd.idB < MAX_CELLS &&
+                    cmd.idA != cmd.idB &&
+                    core.cells[cmd.idA].active && core.cells[cmd.idB].active) {
+                    ConnectionMode mode = ConnectionMode::FmMod;
+                    float amount = (cmd.fA > 0.01f) ? cmd.fA : 0.65f;
+                    if (core.cells[cmd.idA].kind == CellKind::Pulse &&
+                        core.cells[cmd.idB].kind == CellKind::Sound) {
+                        mode = ConnectionMode::Trigger;
+                        amount = 1.0f;
+                    } else if (cmd.u8A != 0u) {
+                        mode = static_cast<ConnectionMode>(cmd.u8A);
+                    }
+                    addConnection(core, cmd.idA, cmd.idB, mode, amount);
+                }
+                break;
+            }
+            case CommandType::DisconnectCells: {
+                removeConnections(core, cmd.idA, cmd.idB, cmd.u8A != 0u);
+                break;
+            }
+            case CommandType::RemoveCell: {
+                removeCellSlot(rt, cmd.idA);
                 break;
             }
             case CommandType::SpawnSoundCell: {
@@ -222,6 +299,8 @@ inline void processAudioBlock(AudioRuntime& rt, float* stereoOut, int numFrames)
     std::array<bool, MAX_CELLS> triggered {};
     std::array<float, MAX_CELLS> fmAmt {};
     std::array<float, MAX_CELLS> ringAmt {};
+    std::array<float, MAX_CELLS> foldBoost {};
+    std::array<float, MAX_CELLS> pitchOct {};
     std::array<float, MAX_CELLS> cutoffScale {};
     cutoffScale.fill(1.0f);
 
@@ -263,8 +342,62 @@ inline void processAudioBlock(AudioRuntime& rt, float* stereoOut, int numFrames)
         } else if (conn.mode == ConnectionMode::FilterCutoff && dst.kind == CellKind::Sound) {
             cutoffScale[conn.target] = std::clamp(cutoffScale[conn.target] * std::pow(2.0f, conn.amount), 0.15f, 4.0f);
             conn.activity = 0.35f + 0.65f * std::abs(conn.amount);
+        } else if (conn.mode == ConnectionMode::PitchOffset && dst.kind == CellKind::Sound) {
+            pitchOct[conn.target] += conn.amount;
+            conn.activity = 0.35f + 0.65f * std::abs(conn.amount);
         } else if (conn.mode == ConnectionMode::Trigger && src.kind == CellKind::Pulse) {
             conn.activity = std::max(conn.activity - dt * 2.5f, src.pulse.triggerFlash);
+        }
+    }
+
+    std::size_t proxCount = 0;
+    for (CellId a = 0; a < MAX_CELLS; ++a) {
+        if (!core.cells[a].active) continue;
+        for (CellId b = static_cast<CellId>(a + 1); b < MAX_CELLS; ++b) {
+            if (!core.cells[b].active) continue;
+
+            const Cell& ca = core.cells[a];
+            const Cell& cb = core.cells[b];
+            const float dx = cb.pos.x - ca.pos.x;
+            const float dy = cb.pos.y - ca.pos.y;
+            const float dist = std::sqrt(dx * dx + dy * dy);
+            const float linkRange = std::max(0.05f, (ca.radius + cb.radius) * 1.45f);
+
+            if (dist < linkRange) {
+                const float strength = std::clamp((linkRange - dist) / linkRange, 0.0f, 1.0f);
+                ConnectionMode mode = ConnectionMode::RingMod;
+
+                if (ca.kind == CellKind::Sound && cb.kind == CellKind::Sound) {
+                    ringAmt[a] = std::clamp(ringAmt[a] + strength * 0.75f, 0.0f, 1.0f);
+                    ringAmt[b] = std::clamp(ringAmt[b] + strength * 0.75f, 0.0f, 1.0f);
+                    foldBoost[a] = std::clamp(foldBoost[a] + strength * 0.65f, 0.0f, 1.5f);
+                    foldBoost[b] = std::clamp(foldBoost[b] + strength * 0.65f, 0.0f, 1.5f);
+
+                    const float cutFactorA = std::pow(2.0f, strength * 1.35f);
+                    const float cutFactorB = std::pow(2.0f, -strength * 0.85f);
+                    cutoffScale[a] = std::clamp(cutoffScale[a] * cutFactorA, 0.15f, 4.0f);
+                    cutoffScale[b] = std::clamp(cutoffScale[b] * (strength > 0.5f ? cutFactorA : cutFactorB), 0.15f, 4.0f);
+                    mode = (strength > 0.55f) ? ConnectionMode::RingMod : ConnectionMode::FilterCutoff;
+                } else if (ca.kind == CellKind::Pulse && cb.kind == CellKind::Sound) {
+                    mode = ConnectionMode::Trigger;
+                    cutoffScale[b] = std::clamp(cutoffScale[b] * std::pow(2.0f, strength * ca.pulse.triggerFlash), 0.15f, 4.0f);
+                    if (ca.pulse.triggerFlash > 0.85f && strength > 0.4f) {
+                        triggered[b] = true;
+                    }
+                } else if (ca.kind == CellKind::Sound && cb.kind == CellKind::Pulse) {
+                    mode = ConnectionMode::Trigger;
+                    cutoffScale[a] = std::clamp(cutoffScale[a] * std::pow(2.0f, strength * cb.pulse.triggerFlash), 0.15f, 4.0f);
+                    if (cb.pulse.triggerFlash > 0.85f && strength > 0.4f) {
+                        triggered[a] = true;
+                    }
+                }
+
+                if (proxCount < MAX_PROXIMITY_LINKS) {
+                    rt.proxLinks[proxCount++] = ProximityLinkVisualState{
+                        true, a, b, mode, strength
+                    };
+                }
+            }
         }
     }
 
@@ -279,12 +412,20 @@ inline void processAudioBlock(AudioRuntime& rt, float* stereoOut, int numFrames)
             if (!c.active || c.kind != CellKind::Sound) continue;
 
             SoundCellState& s = c.sound;
-            const float baseFreq = std::max(25.0f, s.baseFreqHz * std::pow(2.0f, c.pos.x * 1.2f));
+            const float baseFreq = std::max(25.0f, s.baseFreqHz * std::pow(2.0f, c.pos.x * 1.2f + pitchOct[i]));
             const float cutoffHz = std::clamp(s.baseCutoffHz * std::pow(2.0f, c.pos.y * 1.6f) * cutoffScale[i], 30.0f, 16000.0f);
             const bool trigNow = (n == 0) && triggered[i];
 
+            dsp::CellModInputs modIn {};
+            modIn.freqHz     = baseFreq;
+            modIn.cutoffHz   = cutoffHz;
+            modIn.fmIndex    = fmAmt[i];
+            modIn.ringAmt    = ringAmt[i];
+            modIn.foldBoost  = foldBoost[i];
+            modIn.triggerNow = trigNow;
+
             const float sample = dsp::renderSoundCellSample(
-                c, rt.cellDsp[i], baseFreq, cutoffHz, fmAmt[i], ringAmt[i], trigNow, rt.sampleRate);
+                c, rt.cellDsp[i], modIn, rt.sampleRate);
 
             const float pan = std::clamp((c.pos.x + 1.0f) * 0.5f, 0.0f, 1.0f);
             mixL += sample * std::cos(pan * 1.5707963f);
@@ -300,7 +441,7 @@ inline void processAudioBlock(AudioRuntime& rt, float* stereoOut, int numFrames)
     }
 
     const float rms = static_cast<float>(std::sqrt(sumSq / std::max(numFrames, 1)));
-    rt.snapshotBuf.publish(core, rms);
+    rt.snapshotBuf.publish(core, rms, rt.proxLinks, proxCount);
 }
 
 void sdlAudioCallback(void* userdata, Uint8* stream, int len) {
@@ -444,26 +585,32 @@ int main() {
     gl.GenVertexArrays(1, &vao);
     gl.BindVertexArray(vao);
 
-    const GLint locRes     = gl.GetUniformLocation(prog, "uResolution");
-    const GLint locTime    = gl.GetUniformLocation(prog, "uTime");
-    const GLint locMaster  = gl.GetUniformLocation(prog, "uMasterGlow");
-    const GLint locCCount  = gl.GetUniformLocation(prog, "uCellCount");
-    const GLint locCGeom   = gl.GetUniformLocation(prog, "uCellGeom");
-    const GLint locCState  = gl.GetUniformLocation(prog, "uCellState");
-    const GLint locCPal    = gl.GetUniformLocation(prog, "uCellPalette");
-    const GLint locConnCnt = gl.GetUniformLocation(prog, "uConnCount");
-    const GLint locConnMeta= gl.GetUniformLocation(prog, "uConnMeta");
-    const GLint locConnAct = gl.GetUniformLocation(prog, "uConnActivity");
+    const GLint locRes        = gl.GetUniformLocation(prog, "uResolution");
+    const GLint locTime       = gl.GetUniformLocation(prog, "uTime");
+    const GLint locMaster     = gl.GetUniformLocation(prog, "uMasterGlow");
+    const GLint locDraftAct   = gl.GetUniformLocation(prog, "uDraftActive");
+    const GLint locDraftLine  = gl.GetUniformLocation(prog, "uDraftLine");
+    const GLint locCCount     = gl.GetUniformLocation(prog, "uCellCount");
+    const GLint locCGeom      = gl.GetUniformLocation(prog, "uCellGeom");
+    const GLint locCState     = gl.GetUniformLocation(prog, "uCellState");
+    const GLint locCPal       = gl.GetUniformLocation(prog, "uCellPalette");
+    const GLint locConnCnt    = gl.GetUniformLocation(prog, "uConnCount");
+    const GLint locConnMeta   = gl.GetUniformLocation(prog, "uConnMeta");
+    const GLint locConnAct    = gl.GetUniformLocation(prog, "uConnActivity");
 
     RenderSnapshot snap {};
     std::uint64_t seenGen = 0;
-    CellId selectedSoundCell = s0;
+    CellId selectedCell = s0;
     CellId draggedCell = INVALID_CELL;
+    CellId connectSourceCell = INVALID_CELL;
+    Vec2 draftStart {0.0f, 0.0f};
+    Vec2 draftCurrent {0.0f, 0.0f};
+    float desiredRadius = 0.12f;
     std::uint8_t spawnCounter = 0;
     const Uint64 startTicks = SDL_GetPerformanceCounter();
     const double perfFreq = static_cast<double>(SDL_GetPerformanceFrequency());
 
-    std::printf("Steuerung: Linksklick+Ziehen = Zelle bewegen | Rechtsklick = Sound/Pulse spawnen | E = Engine wechseln | ESC = Beenden\n");
+    std::printf("Steuerung: Linksklick+Ziehen = Bewegen | Shift+Linksklick = Verbinden (mit Vorschau) | Shift+Mittelklick = Links loeschen | U = Letzten Link loeschen | Mausrad = Radius | Mittelklick/Entf = Zelle loeschen | Rechtsklick = Spawnen | E = Engine | ESC = Ende\n");
 
     bool running = true;
     while (running) {
@@ -477,6 +624,23 @@ int main() {
             return Vec2{std::clamp(nx, -1.0f, 1.0f), std::clamp(ny, -1.0f, 1.0f)};
         };
 
+        auto pickCell = [&](Vec2 pos, float minPickRadius) -> CellId {
+            float bestDist = minPickRadius;
+            CellId hit = INVALID_CELL;
+            for (std::size_t i = 0; i < MAX_CELLS; ++i) {
+                const auto& c = snap.cells[i];
+                if (!c.active) continue;
+                const float dx = (c.pos.x - pos.x) * aspect;
+                const float dy = (c.pos.y - pos.y);
+                const float d = std::sqrt(dx * dx + dy * dy);
+                if (d < std::max(c.radius * 1.35f, bestDist)) {
+                    bestDist = d;
+                    hit = static_cast<CellId>(i);
+                }
+            }
+            return hit;
+        };
+
         SDL_Event ev {};
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) {
@@ -484,36 +648,63 @@ int main() {
             } else if (ev.type == SDL_KEYDOWN) {
                 if (ev.key.keysym.sym == SDLK_ESCAPE) {
                     running = false;
-                } else if (ev.key.keysym.sym == SDLK_e && selectedSoundCell < MAX_CELLS) {
-                    rt.cmdQueue.push(Command{CommandType::CycleSoundEngine, selectedSoundCell, INVALID_CELL, 0, 0.0f, {}});
+                } else if (ev.key.keysym.sym == SDLK_e && selectedCell < MAX_CELLS &&
+                           snap.cells[selectedCell].active && snap.cells[selectedCell].kind == CellKind::Sound) {
+                    rt.cmdQueue.push(Command{CommandType::CycleSoundEngine, selectedCell, INVALID_CELL, 0, 0.0f, {}});
                     SDL_LockAudioDevice(audioDev);
-                    const auto curEng = rt.core.cells[selectedSoundCell].sound.engine;
+                    const auto curEng = rt.core.cells[selectedCell].sound.engine;
                     const auto nextEng = static_cast<SoundEngineType>((static_cast<std::uint8_t>(curEng) + 1u) % 4u);
                     SDL_UnlockAudioDevice(audioDev);
                     std::printf("Zelle %u -> Engine: %s\n",
-                                static_cast<unsigned>(selectedSoundCell), engineName(nextEng));
+                                static_cast<unsigned>(selectedCell), engineName(nextEng));
+                } else if (ev.key.keysym.sym == SDLK_u && selectedCell < MAX_CELLS && snap.cells[selectedCell].active) {
+                    rt.cmdQueue.push(Command{CommandType::DisconnectCells, selectedCell, INVALID_CELL, 1, 0.0f, {}});
+                    std::printf("Letzte Verbindung von Zelle %u entfernt\n", static_cast<unsigned>(selectedCell));
+                } else if ((ev.key.keysym.sym == SDLK_BACKSPACE || ev.key.keysym.sym == SDLK_DELETE) &&
+                           selectedCell < MAX_CELLS && snap.cells[selectedCell].active) {
+                    rt.cmdQueue.push(Command{CommandType::RemoveCell, selectedCell, INVALID_CELL, 0, 0.0f, {}});
+                    std::printf("Zelle %u entfernt\n", static_cast<unsigned>(selectedCell));
+                    selectedCell = INVALID_CELL;
+                }
+            } else if (ev.type == SDL_MOUSEWHEEL) {
+                if (selectedCell < MAX_CELLS && snap.cells[selectedCell].active) {
+                    desiredRadius = std::clamp(desiredRadius + static_cast<float>(ev.wheel.y) * 0.015f, 0.03f, 0.35f);
+                    rt.cmdQueue.push(Command{CommandType::SetCellRadius, selectedCell, INVALID_CELL, 0, desiredRadius, {}});
                 }
             } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
                 const Vec2 mpos = toNormPos(ev.button.x, ev.button.y);
+                const bool shiftHeld = (SDL_GetModState() & KMOD_SHIFT) != 0;
+
                 if (ev.button.button == SDL_BUTTON_LEFT) {
-                    float bestDist = 0.18f;
-                    CellId hit = INVALID_CELL;
-                    for (std::size_t i = 0; i < MAX_CELLS; ++i) {
-                        const auto& c = snap.cells[i];
-                        if (!c.active) continue;
-                        const float dx = (c.pos.x - mpos.x) * aspect;
-                        const float dy = (c.pos.y - mpos.y);
-                        const float d = std::sqrt(dx * dx + dy * dy);
-                        if (d < std::max(c.radius * 1.4f, bestDist)) {
-                            bestDist = d;
-                            hit = static_cast<CellId>(i);
+                    const CellId hit = pickCell(mpos, 0.16f);
+                    if (shiftHeld) {
+                        if (hit != INVALID_CELL) {
+                            connectSourceCell = hit;
+                            selectedCell = hit;
+                            draftStart = snap.cells[hit].pos;
+                            draftCurrent = mpos;
+                        }
+                    } else {
+                        if (hit != INVALID_CELL) {
+                            draggedCell = hit;
+                            selectedCell = hit;
+                            desiredRadius = snap.cells[hit].radius;
+                            rt.cmdQueue.push(Command{CommandType::MoveCell, draggedCell, INVALID_CELL, 0, 0.0f, mpos});
                         }
                     }
-                    draggedCell = (hit != INVALID_CELL) ? hit : s0;
-                    if (draggedCell < MAX_CELLS && snap.cells[draggedCell].kind == CellKind::Sound) {
-                        selectedSoundCell = draggedCell;
+                } else if (ev.button.button == SDL_BUTTON_MIDDLE) {
+                    const CellId hit = pickCell(mpos, 0.14f);
+                    if (shiftHeld) {
+                        if (hit != INVALID_CELL) {
+                            rt.cmdQueue.push(Command{CommandType::DisconnectCells, hit, INVALID_CELL, 0, 0.0f, {}});
+                            std::printf("Alle Verbindungen an Zelle %u geloest\n", static_cast<unsigned>(hit));
+                        }
+                    } else if (hit != INVALID_CELL) {
+                        rt.cmdQueue.push(Command{CommandType::RemoveCell, hit, INVALID_CELL, 0, 0.0f, {}});
+                        if (selectedCell == hit) selectedCell = INVALID_CELL;
+                        if (draggedCell == hit) draggedCell = INVALID_CELL;
+                        std::printf("Zelle %u per Mittelklick entfernt\n", static_cast<unsigned>(hit));
                     }
-                    rt.cmdQueue.push(Command{CommandType::MoveCell, draggedCell, INVALID_CELL, 0, 0.0f, mpos});
                 } else if (ev.button.button == SDL_BUTTON_RIGHT) {
                     const std::uint8_t idx = spawnCounter++;
                     if ((idx % 3u) == 2u) {
@@ -523,10 +714,22 @@ int main() {
                     }
                 }
             } else if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT) {
+                if (connectSourceCell != INVALID_CELL) {
+                    const Vec2 mpos = toNormPos(ev.button.x, ev.button.y);
+                    const CellId targetHit = pickCell(mpos, 0.16f);
+                    if (targetHit != INVALID_CELL && targetHit != connectSourceCell) {
+                        rt.cmdQueue.push(Command{CommandType::ConnectCells, connectSourceCell, targetHit, 0, 0.65f, {}});
+                        std::printf("Verbunden: Zelle %u -> Zelle %u\n",
+                                    static_cast<unsigned>(connectSourceCell), static_cast<unsigned>(targetHit));
+                    }
+                    connectSourceCell = INVALID_CELL;
+                }
                 draggedCell = INVALID_CELL;
-            } else if (ev.type == SDL_MOUSEMOTION && (ev.motion.state & SDL_BUTTON_LMASK)) {
-                if (draggedCell != INVALID_CELL) {
-                    const Vec2 mpos = toNormPos(ev.motion.x, ev.motion.y);
+            } else if (ev.type == SDL_MOUSEMOTION) {
+                const Vec2 mpos = toNormPos(ev.motion.x, ev.motion.y);
+                if (connectSourceCell != INVALID_CELL) {
+                    draftCurrent = mpos;
+                } else if ((ev.motion.state & SDL_BUTTON_LMASK) && draggedCell != INVALID_CELL) {
                     rt.cmdQueue.push(Command{CommandType::MoveCell, draggedCell, INVALID_CELL, 0, 0.0f, mpos});
                 }
             }
@@ -571,8 +774,21 @@ int main() {
             activeConnCount = static_cast<int>(i) + 1;
         }
 
+        for (std::size_t p = 0; p < snap.proximityCount && activeConnCount < static_cast<int>(MAX_CONNECTIONS); ++p) {
+            const auto& pl = snap.proximityLinks[p];
+            if (!pl.active) continue;
+            const int slot = activeConnCount++;
+            connMeta[slot * 4 + 0] = static_cast<GLint>(pl.source);
+            connMeta[slot * 4 + 1] = static_cast<GLint>(pl.target);
+            connMeta[slot * 4 + 2] = static_cast<GLint>(pl.mode);
+            connMeta[slot * 4 + 3] = 2;
+            connAct[slot] = std::clamp(pl.strength, 0.15f, 1.0f);
+        }
+
         const float elapsedSec = static_cast<float>(
             static_cast<double>(SDL_GetPerformanceCounter() - startTicks) / perfFreq);
+
+        const int draftActive = (connectSourceCell != INVALID_CELL) ? 1 : 0;
 
         glViewport(0, 0, w, h);
         gl.UseProgram(prog);
@@ -581,6 +797,11 @@ int main() {
         gl.Uniform2f(locRes, static_cast<float>(w), static_cast<float>(h));
         gl.Uniform1f(locTime, elapsedSec);
         gl.Uniform1f(locMaster, snap.masterRms * 4.0f);
+        gl.Uniform1i(locDraftAct, draftActive);
+        if (locDraftLine >= 0) {
+            const float dArr[4] = {draftStart.x, draftStart.y, draftCurrent.x, draftCurrent.y};
+            gl.Uniform4fv(locDraftLine, 1, dArr);
+        }
 
         gl.Uniform1i(locCCount, activeCellCount);
         gl.Uniform4fv(locCGeom, MAX_CELLS, cGeom.data());
