@@ -8,6 +8,7 @@
 #include <cstdio>
 
 #include "core/command_queue.hpp"
+#include "core/dsp_engines.hpp"
 #include "core/patch_core.hpp"
 #include "core/snapshot_buffer.hpp"
 #include "gfx/shaders.hpp"
@@ -30,8 +31,8 @@ using PFNGLBINDVERTEXARRAYPROC    = void   (APIENTRY *)(GLuint);
 using PFNGLDELETEVERTEXARRAYSPROC = void   (APIENTRY *)(GLsizei, const GLuint*);
 using PFNGLGETUNIFORMLOCATIONPROC = GLint  (APIENTRY *)(GLuint, const GLchar*);
 using PFNGLUNIFORM1FPROC          = void   (APIENTRY *)(GLint, GLfloat);
-using PFNGLUNIFORM1IVPROC = void (APIENTRY *)(GLint, GLsizei, const GLint*);
 using PFNGLUNIFORM1IPROC          = void   (APIENTRY *)(GLint, GLint);
+using PFNGLUNIFORM1IVPROC         = void   (APIENTRY *)(GLint, GLsizei, const GLint*);
 using PFNGLUNIFORM1FVPROC         = void   (APIENTRY *)(GLint, GLsizei, const GLfloat*);
 using PFNGLUNIFORM2FPROC          = void   (APIENTRY *)(GLint, GLfloat, GLfloat);
 using PFNGLUNIFORM4FVPROC         = void   (APIENTRY *)(GLint, GLsizei, const GLfloat*);
@@ -94,8 +95,8 @@ struct GlFuncs {
                GetShaderInfoLog && CreateProgram && AttachShader && LinkProgram &&
                GetProgramiv && GetProgramInfoLog && UseProgram && DeleteShader &&
                DeleteProgram && GenVertexArrays && BindVertexArray &&
-               DeleteVertexArrays && GetUniformLocation && Uniform1f && Uniform1i && Uniform1iv &&
-               Uniform1fv && Uniform2f && Uniform4fv && Uniform4iv;
+               DeleteVertexArrays && GetUniformLocation && Uniform1f && Uniform1i &&
+               Uniform1iv && Uniform1fv && Uniform2f && Uniform4fv && Uniform4iv;
     }
 };
 
@@ -103,22 +104,32 @@ namespace synaps::cells {
 
 struct AudioRuntime {
     PatchCore core {};
+    std::array<dsp::CellDspContext, MAX_CELLS> cellDsp {};
     SpscCommandQueue<256> cmdQueue {};
     LockFreeSnapshotBuffer snapshotBuf {};
     float sampleRate = 48000.0f;
 };
 
-inline float wrap01(float x) noexcept {
-    x -= std::floor(x);
-    return (x >= 1.0f) ? (x - 1.0f) : x;
+inline const char* engineName(SoundEngineType e) noexcept {
+    switch (e) {
+        case SoundEngineType::FmDrone:        return "FmDrone";
+        case SoundEngineType::WavefoldPad:    return "WavefoldPad";
+        case SoundEngineType::NoiseResonator: return "NoiseResonator";
+        case SoundEngineType::PercBurst:      return "PercBurst";
+        default:                              return "Unknown";
+    }
 }
 
-inline CellId allocateCellSlot(PatchCore& core) noexcept {
+inline CellId allocateCellSlot(AudioRuntime& rt) noexcept {
+    PatchCore& core = rt.core;
     for (CellId i = 0; i < MAX_CELLS; ++i) {
         if (!core.cells[i].active) {
             core.cells[i] = Cell{};
             core.cells[i].id = i;
             core.cells[i].active = true;
+            rt.cellDsp[i].filter.reset();
+            rt.cellDsp[i].rng = 0x5A17C3D9u ^ (static_cast<std::uint32_t>(i) * 0x9E3779B9u);
+            rt.cellDsp[i].pitchEnv = 0.0f;
             return i;
         }
     }
@@ -140,9 +151,10 @@ inline void addConnection(PatchCore& core, CellId src, CellId dst, ConnectionMod
     }
 }
 
-inline void applyCommands(PatchCore& core, SpscCommandQueue<256>& queue) noexcept {
+inline void applyCommands(AudioRuntime& rt) noexcept {
+    PatchCore& core = rt.core;
     Command cmd {};
-    while (queue.pop(cmd)) {
+    while (rt.cmdQueue.pop(cmd)) {
         switch (cmd.type) {
             case CommandType::MoveCell: {
                 if (cmd.idA < MAX_CELLS && core.cells[cmd.idA].active) {
@@ -152,7 +164,7 @@ inline void applyCommands(PatchCore& core, SpscCommandQueue<256>& queue) noexcep
                 break;
             }
             case CommandType::SpawnSoundCell: {
-                const CellId id = allocateCellSlot(core);
+                const CellId id = allocateCellSlot(rt);
                 if (id != INVALID_CELL) {
                     Cell& c = core.cells[id];
                     c.kind = CellKind::Sound;
@@ -161,16 +173,18 @@ inline void applyCommands(PatchCore& core, SpscCommandQueue<256>& queue) noexcep
                     c.radius = (cmd.fA > 0.02f) ? cmd.fA : 0.11f;
                     c.targetRadius = c.radius;
                     c.paletteIndex = cmd.u8A;
-                    c.sound.engine = SoundEngineType::FmDrone;
+                    c.sound.engine = static_cast<SoundEngineType>(cmd.u8A % 4u);
                     c.sound.baseFreqHz = 82.4f + static_cast<float>(id) * 27.5f;
-                    c.sound.baseCutoffHz = 1100.0f;
+                    c.sound.baseCutoffHz = 1400.0f;
+                    c.sound.resonance = 0.35f;
+                    c.sound.driveOrFold = 0.45f;
                     c.sound.gain = 0.35f;
-                    c.sound.envValue = 0.8f;
+                    c.sound.envValue = 0.85f;
                 }
                 break;
             }
             case CommandType::SpawnPulseCell: {
-                const CellId id = allocateCellSlot(core);
+                const CellId id = allocateCellSlot(rt);
                 if (id != INVALID_CELL) {
                     Cell& c = core.cells[id];
                     c.kind = CellKind::Pulse;
@@ -184,6 +198,16 @@ inline void applyCommands(PatchCore& core, SpscCommandQueue<256>& queue) noexcep
                 }
                 break;
             }
+            case CommandType::CycleSoundEngine: {
+                if (cmd.idA < MAX_CELLS && core.cells[cmd.idA].active &&
+                    core.cells[cmd.idA].kind == CellKind::Sound) {
+                    auto& eng = core.cells[cmd.idA].sound.engine;
+                    const std::uint8_t nextEng = static_cast<std::uint8_t>((static_cast<std::uint8_t>(eng) + 1u) % 4u);
+                    eng = static_cast<SoundEngineType>(nextEng);
+                    rt.cellDsp[cmd.idA].filter.reset();
+                }
+                break;
+            }
             default:
                 break;
         }
@@ -192,11 +216,14 @@ inline void applyCommands(PatchCore& core, SpscCommandQueue<256>& queue) noexcep
 
 inline void processAudioBlock(AudioRuntime& rt, float* stereoOut, int numFrames) noexcept {
     PatchCore& core = rt.core;
-    applyCommands(core, rt.cmdQueue);
+    applyCommands(rt);
 
     const float dt = static_cast<float>(numFrames) / rt.sampleRate;
     std::array<bool, MAX_CELLS> triggered {};
     std::array<float, MAX_CELLS> fmAmt {};
+    std::array<float, MAX_CELLS> ringAmt {};
+    std::array<float, MAX_CELLS> cutoffScale {};
+    cutoffScale.fill(1.0f);
 
     for (CellId i = 0; i < MAX_CELLS; ++i) {
         Cell& c = core.cells[i];
@@ -230,12 +257,17 @@ inline void processAudioBlock(AudioRuntime& rt, float* stereoOut, int numFrames)
         if (conn.mode == ConnectionMode::FmMod && dst.kind == CellKind::Sound) {
             fmAmt[conn.target] += std::abs(conn.amount) * 2.5f;
             conn.activity = 0.4f + 0.6f * std::abs(conn.amount);
+        } else if (conn.mode == ConnectionMode::RingMod && dst.kind == CellKind::Sound) {
+            ringAmt[conn.target] = std::clamp(ringAmt[conn.target] + std::abs(conn.amount), 0.0f, 1.0f);
+            conn.activity = 0.4f + 0.6f * std::abs(conn.amount);
+        } else if (conn.mode == ConnectionMode::FilterCutoff && dst.kind == CellKind::Sound) {
+            cutoffScale[conn.target] = std::clamp(cutoffScale[conn.target] * std::pow(2.0f, conn.amount), 0.15f, 4.0f);
+            conn.activity = 0.35f + 0.65f * std::abs(conn.amount);
         } else if (conn.mode == ConnectionMode::Trigger && src.kind == CellKind::Pulse) {
             conn.activity = std::max(conn.activity - dt * 2.5f, src.pulse.triggerFlash);
         }
     }
 
-    constexpr float twoPi = 6.28318530718f;
     double sumSq = 0.0;
 
     for (int n = 0; n < numFrames; ++n) {
@@ -247,30 +279,20 @@ inline void processAudioBlock(AudioRuntime& rt, float* stereoOut, int numFrames)
             if (!c.active || c.kind != CellKind::Sound) continue;
 
             SoundCellState& s = c.sound;
-            if (n == 0 && triggered[i]) {
-                s.envValue = 1.0f;
-            } else {
-                s.envValue = std::max(0.22f, s.envValue - (1.4f / rt.sampleRate));
-            }
+            const float baseFreq = std::max(25.0f, s.baseFreqHz * std::pow(2.0f, c.pos.x * 1.2f));
+            const float cutoffHz = std::clamp(s.baseCutoffHz * std::pow(2.0f, c.pos.y * 1.6f) * cutoffScale[i], 30.0f, 16000.0f);
+            const bool trigNow = (n == 0) && triggered[i];
 
-            const float freq = std::max(25.0f, s.baseFreqHz * std::pow(2.0f, c.pos.x * 1.2f));
-            const float modWave = std::sin(twoPi * s.phaseSecondary);
-            const float instFreq = std::max(20.0f, freq + modWave * fmAmt[i] * 90.0f);
-
-            s.phasePrimary   = wrap01(s.phasePrimary + instFreq / rt.sampleRate);
-            s.phaseSecondary = wrap01(s.phaseSecondary + (freq * 1.5f) / rt.sampleRate);
-
-            const float raw = std::sin(twoPi * s.phasePrimary + 0.35f * modWave);
-            const float sample = std::tanh(raw * (1.0f + s.driveOrFold * 3.0f)) * s.gain * s.envValue;
-            s.rmsLevel = 0.994f * s.rmsLevel + 0.006f * std::abs(sample);
+            const float sample = dsp::renderSoundCellSample(
+                c, rt.cellDsp[i], baseFreq, cutoffHz, fmAmt[i], ringAmt[i], trigNow, rt.sampleRate);
 
             const float pan = std::clamp((c.pos.x + 1.0f) * 0.5f, 0.0f, 1.0f);
             mixL += sample * std::cos(pan * 1.5707963f);
             mixR += sample * std::sin(pan * 1.5707963f);
         }
 
-        const float outL = std::tanh(mixL * core.masterGain);
-        const float outR = std::tanh(mixR * core.masterGain);
+        const float outL = dsp::fastTanh(mixL * core.masterGain);
+        const float outR = dsp::fastTanh(mixR * core.masterGain);
         stereoOut[n * 2 + 0] = outL;
         stereoOut[n * 2 + 1] = outR;
         sumSq += 0.5 * (static_cast<double>(outL) * outL + static_cast<double>(outR) * outR);
@@ -372,23 +394,25 @@ int main() {
     }
 
     AudioRuntime rt {};
-    const CellId s0 = allocateCellSlot(rt.core);
+    const CellId s0 = allocateCellSlot(rt);
     rt.core.cells[s0].kind = CellKind::Sound;
     rt.core.cells[s0].pos = {-0.35f, 0.0f};
     rt.core.cells[s0].radius = rt.core.cells[s0].targetRadius = 0.13f;
     rt.core.cells[s0].paletteIndex = 0;
+    rt.core.cells[s0].sound.engine = SoundEngineType::FmDrone;
     rt.core.cells[s0].sound.baseFreqHz = 110.0f;
     rt.core.cells[s0].sound.gain = 0.35f;
 
-    const CellId s1 = allocateCellSlot(rt.core);
+    const CellId s1 = allocateCellSlot(rt);
     rt.core.cells[s1].kind = CellKind::Sound;
     rt.core.cells[s1].pos = {0.35f, 0.15f};
     rt.core.cells[s1].radius = rt.core.cells[s1].targetRadius = 0.11f;
     rt.core.cells[s1].paletteIndex = 1;
+    rt.core.cells[s1].sound.engine = SoundEngineType::WavefoldPad;
     rt.core.cells[s1].sound.baseFreqHz = 165.0f;
     rt.core.cells[s1].sound.gain = 0.30f;
 
-    const CellId p0 = allocateCellSlot(rt.core);
+    const CellId p0 = allocateCellSlot(rt);
     rt.core.cells[p0].kind = CellKind::Pulse;
     rt.core.cells[p0].pos = {0.0f, -0.35f};
     rt.core.cells[p0].radius = rt.core.cells[p0].targetRadius = 0.075f;
@@ -433,10 +457,13 @@ int main() {
 
     RenderSnapshot snap {};
     std::uint64_t seenGen = 0;
+    CellId selectedSoundCell = s0;
     CellId draggedCell = INVALID_CELL;
-    bool spawnTogglePulse = false;
+    std::uint8_t spawnCounter = 0;
     const Uint64 startTicks = SDL_GetPerformanceCounter();
     const double perfFreq = static_cast<double>(SDL_GetPerformanceFrequency());
+
+    std::printf("Steuerung: Linksklick+Ziehen = Zelle bewegen | Rechtsklick = Sound/Pulse spawnen | E = Engine wechseln | ESC = Beenden\n");
 
     bool running = true;
     while (running) {
@@ -454,8 +481,18 @@ int main() {
         while (SDL_PollEvent(&ev)) {
             if (ev.type == SDL_QUIT) {
                 running = false;
-            } else if (ev.type == SDL_KEYDOWN && ev.key.keysym.sym == SDLK_ESCAPE) {
-                running = false;
+            } else if (ev.type == SDL_KEYDOWN) {
+                if (ev.key.keysym.sym == SDLK_ESCAPE) {
+                    running = false;
+                } else if (ev.key.keysym.sym == SDLK_e && selectedSoundCell < MAX_CELLS) {
+                    rt.cmdQueue.push(Command{CommandType::CycleSoundEngine, selectedSoundCell, INVALID_CELL, 0, 0.0f, {}});
+                    SDL_LockAudioDevice(audioDev);
+                    const auto curEng = rt.core.cells[selectedSoundCell].sound.engine;
+                    const auto nextEng = static_cast<SoundEngineType>((static_cast<std::uint8_t>(curEng) + 1u) % 4u);
+                    SDL_UnlockAudioDevice(audioDev);
+                    std::printf("Zelle %u -> Engine: %s\n",
+                                static_cast<unsigned>(selectedSoundCell), engineName(nextEng));
+                }
             } else if (ev.type == SDL_MOUSEBUTTONDOWN) {
                 const Vec2 mpos = toNormPos(ev.button.x, ev.button.y);
                 if (ev.button.button == SDL_BUTTON_LEFT) {
@@ -473,13 +510,16 @@ int main() {
                         }
                     }
                     draggedCell = (hit != INVALID_CELL) ? hit : s0;
+                    if (draggedCell < MAX_CELLS && snap.cells[draggedCell].kind == CellKind::Sound) {
+                        selectedSoundCell = draggedCell;
+                    }
                     rt.cmdQueue.push(Command{CommandType::MoveCell, draggedCell, INVALID_CELL, 0, 0.0f, mpos});
                 } else if (ev.button.button == SDL_BUTTON_RIGHT) {
-                    spawnTogglePulse = !spawnTogglePulse;
-                    if (spawnTogglePulse) {
-                        rt.cmdQueue.push(Command{CommandType::SpawnPulseCell, INVALID_CELL, INVALID_CELL, 3, 2.2f, mpos});
+                    const std::uint8_t idx = spawnCounter++;
+                    if ((idx % 3u) == 2u) {
+                        rt.cmdQueue.push(Command{CommandType::SpawnPulseCell, INVALID_CELL, INVALID_CELL, idx, 2.2f, mpos});
                     } else {
-                        rt.cmdQueue.push(Command{CommandType::SpawnSoundCell, INVALID_CELL, INVALID_CELL, 4, 0.11f, mpos});
+                        rt.cmdQueue.push(Command{CommandType::SpawnSoundCell, INVALID_CELL, INVALID_CELL, idx, 0.11f, mpos});
                     }
                 }
             } else if (ev.type == SDL_MOUSEBUTTONUP && ev.button.button == SDL_BUTTON_LEFT) {

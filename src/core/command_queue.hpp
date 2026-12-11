@@ -12,7 +12,8 @@ enum class CommandType : std::uint16_t {
     None = 0,
     SpawnSoundCell,
     SpawnPulseCell,
-    MoveCell
+    MoveCell,
+    CycleSoundEngine
 };
 
 struct Command {
